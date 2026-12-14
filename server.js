@@ -204,8 +204,14 @@ const handler = async (req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' }); return res.end(); }
   try {
     const u = new URL(req.url, 'http://localhost');
-    const parts = u.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    const dec = x => { try { return decodeURIComponent(x); } catch { return x; } };
+    const raw = u.searchParams.get('__p');             // diisi rewrite Vercel (path asli)
+    const parts = (raw !== null ? raw : u.pathname).split('/').filter(Boolean).map(dec);
+    if (parts[0] === 'api') parts.shift();
+    if (parts[0] === 'index') parts.shift();
     const [name, arg] = parts;
+
+    if (!name) return ok(res, { name: 'ShiroDesu API', endpoints: ['/search/:kata', '/episode/:slug', '/server/:serverId', '/health'], base: BASE });
 
     if (name === 'health') return ok(res, { base: BASE });
     if (name === 'search') {
@@ -237,3 +243,4 @@ const handler = async (req, res) => {
 module.exports = handler;   // dipakai Vercel (api/index.js)
 if (require.main === module)  // dipakai lokal: node server.js
   http.createServer(handler).listen(PORT, '127.0.0.1', () => console.log(`API siap di http://localhost:${PORT}  (sumber: ${BASE})`));
+                           
