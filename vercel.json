@@ -1,5 +1,5 @@
 {
   "regions": ["sin1"],
   "functions": { "api/index.js": { "maxDuration": 30 } },
-  "rewrites": [{ "source": "/(.*)", "destination": "/api/index" }]
+  "rewrites": [{ "source": "/:path*", "destination": "/api/index?__p=:path*" }]
 }
