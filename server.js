@@ -155,14 +155,28 @@ async function getGenre(id, page) {
 }
 
 /* ---------- jadwal ---------- */
+/* Halaman jadwal tidak punya gambar, jadi poster dipinjam dari daftar "sedang tayang" (hasilnya di-cache). */
+async function posterMap() {
+  const map = {};
+  try {
+    for (let p = 1; p <= 6; p++) {
+      const r = await remember('on:' + p, 300, () => getList('ongoing', p));
+      r.data.animeList.forEach(a => { if (a.poster) map[a.animeId] = a.poster; });
+      if (!r.pagination || !r.pagination.hasNextPage) break;
+    }
+  } catch { /* tanpa poster pun jadwal tetap tampil */ }
+  return map;
+}
+
 async function getSchedule() {
   const $ = await load('/jadwal-rilis/');
+  const posters = await posterMap();
   const days = [];
   $('.kglist321').each((_, el) => {
     const anime_list = [];
     $(el).find('ul li a').each((_, a) => {
       const slug = slugOf($(a).attr('href'));
-      if (slug) anime_list.push({ title: clean($(a).text()), slug, href: animeRef(slug), poster: '' });
+      if (slug) anime_list.push({ title: clean($(a).text()), slug, href: animeRef(slug), poster: posters[slug] || '' });
     });
     if (anime_list.length) days.push({ day: clean($(el).find('h2').first().text()), anime_list });
   });
@@ -362,75 +376,45 @@ async function resolveServer(sid) {
   return { data: { url } };
 }
 
-/* ---------- HTTP ---------- */
-const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' };
-const cdn = sec => sec ? `public, s-maxage=${sec}, stale-while-revalidate=${sec * 2}` : 'no-store';
+/* ---------- diagnosa (butuh DEBUG=1) ---------- */
+function summarize(html) {
+  const $ = cheerio.load(html);
+  const lines = ['TITLE: ' + clean($('title').text())];
+  const seen = new Set();
+  $('body [class]').each((_, el) => {
+    if (lines.length > 160) return false;
+    const tag = el.tagName || el.name;
+    const key = tag + '|' + $(el).attr('class');
+    if (seen.has(key) || /^(script|style|path|svg)$/.test(tag)) return;
+    seen.add(key);
+    const href = $(el).attr('href') || $(el).find('a').first().attr('href') || '';
+    lines.push(`${tag}.${String($(el).attr('class')).trim().replace(/\s+/g, '.')} | ${clean($(el).text()).slice(0, 28)} | ${href.replace(BASE, '').slice(0, 50)}`);
+  });
+  return lines.join('\n');
+}
 
-const send = (res, code, body, cacheControl = 'no-store') => {
-  res.writeHead(code, { ...CORS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': cacheControl });
-  res.end(JSON.stringify(body));
-};
-const ok = (res, r, ttl = 0) => send(res, 200, { status: 'success', ok: true, statusCode: 200, message: 'ok', data: r.data, pagination: r.pagination || null }, cdn(ttl));
-const fail = (res, code, message) => send(res, code, { status: 'error', ok: false, statusCode: code, message, data: null, pagination: null });
-
-/* [fungsi, ttl cache detik] */
-const handler = async (req, res) => {
-  if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
-  try {
-    const u = new URL(req.url, 'http://localhost');
-    const dec = x => { try { return decodeURIComponent(x); } catch { return x; } };
-    const raw = u.searchParams.get('__p');             // diisi rewrite Vercel (path asli)
-    const parts = (raw !== null ? raw : u.pathname).split('/').filter(Boolean).map(dec);
-    if (parts[0] === 'api') parts.shift();
-    if (parts[0] === 'index') parts.shift();
-    const [name, arg] = parts;
-    const page = pageNum(u.searchParams.get('page'));
-    const run = (key, ttl, fn) => remember(key, ttl, fn).then(r => ok(res, r, ttl));
-
-    switch (name) {
-      case undefined: return ok(res, { data: { name: 'ShiroDesu API', base: BASE, endpoints: ['/home', '/ongoing-anime?page=', '/complete-anime?page=', '/schedule', '/genre', '/genre/:id?page=', '/anime/:id', '/batch/:id', '/unlimited', '/search/:kata', '/episode/:slug', '/server/:serverId'] } });
-      case 'health': return ok(res, { data: { base: BASE } });
-      case 'home': return await run('home', 300, getHome);
-      case 'ongoing-anime': return await run('on:' + page, 300, () => getList('ongoing', page));
-      case 'complete-anime': return await run('co:' + page, 900, () => getList('complete', page));
-      case 'schedule': return await run('sch', 3600, getSchedule);
-      case 'unlimited': return await run('unl', 21600, getUnlimited);
-      case 'genre':
-        if (!arg) return await run('genres', 86400, getGenres);
-        if (!validSlug(arg)) throw new HttpError(400, 'Genre tidak valid');
-        return await run(`g:${arg}:${page}`, 900, () => getGenre(arg, page));
-      case 'anime':
-        if (!validSlug(arg)) throw new HttpError(400, 'ID anime tidak valid');
-        return await run('a:' + arg, 1800, () => getAnime(arg));
-      case 'batch':
-        if (!validSlug(arg)) throw new HttpError(400, 'ID batch tidak valid');
-        return await run('b:' + arg, 1800, () => getBatch(arg));
-      case 'search': {
-        const q = (arg || u.searchParams.get('q') || '').trim();
-        if (!q) throw new HttpError(400, 'Kata kunci kosong');
-        return await run('s:' + q.toLowerCase(), 600, () => getSearch(q));
-      }
-      case 'episode':
-        if (!validSlug(arg)) throw new HttpError(400, 'Slug episode tidak valid');
-        return await run('e:' + arg, 300, () => getEpisode(arg));
-      case 'server':
-        if (!/^[\w.-]{1,80}$/.test(arg || '')) throw new HttpError(400, 'serverId tidak valid');
-        return ok(res, await resolveServer(arg));        // jangan di-cache
-      case '_debug': {                                   // butuh env DEBUG=1: HTML mentah untuk cek selector
-        if (process.env.DEBUG !== '1') break;
-        const path = u.searchParams.get('path') || '/';
-        if (!path.startsWith('/') || path.startsWith('//')) throw new HttpError(400, 'path harus diawali /');
-        const html = await request(BASE + path);
-        res.writeHead(200, { ...CORS, 'Content-Type': 'text/plain; charset=utf-8' });
-        return res.end(html);
-      }
-    }
-    throw new HttpError(404, 'Endpoint tidak ada');
-  } catch (e) {
-    fail(res, e.code || 500, e.message || 'Kesalahan server');
+async function diagnose() {
+  const out = {};
+  const t = async (k, fn, info) => {
+    try { const r = await fn(); out[k] = 'OK ' + (info ? info(r) : ''); return r; }
+    catch (e) { out[k] = 'ERR ' + (e.code || '') + ' ' + e.message; return null; }
+  };
+  await t('home', getHome, r => `ongoing=${r.data.ongoing.animeList.length} completed=${r.data.completed.animeList.length}`);
+  await t('ongoing', () => getList('ongoing', 1), r => r.data.animeList.length + ' item');
+  await t('complete', () => getList('complete', 1), r => r.data.animeList.length + ' item');
+  await t('schedule', getSchedule, r => r.data.length + ' hari');
+  await t('genre', getGenres, r => r.data.genreList.length + ' genre');
+  await t('genre/action', () => getGenre('action', 1), r => r.data.animeList.length + ' item');
+  await t('unlimited', getUnlimited, r => r.data.list.length + ' grup');
+  const a = await t('anime/borot-sub-indo', () => getAnime('borot-sub-indo'), r => `eps=${r.data.episodeList.length} batch=${!!r.data.batch} sinopsis=${r.data.synopsis.paragraphs.length}`);
+  if (a && a.data.batch) await t('batch', () => getBatch(a.data.batch.batchId), r => r.data.downloadUrl.formats[0].qualities.length + ' kualitas');
+  const ep = a && a.data.episodeList[0];
+  if (ep) {
+    const e = await t('episode/' + ep.episodeId, () => getEpisode(ep.episodeId), r => `server=${r.data.server.qualities.length} stream=${!!r.data.defaultStreamingUrl} next=${r.data.hasNextEpisode} daftar=${r.data.info.episodeList.length}`);
+    const sid = e && e.data.server.qualities[0] && e.data.server.qualities[0].serverList[0] && e.data.server.qualities[0].serverList[0].serverId;
+    if (sid) await t('server/' + sid, () => resolveServer(sid), r => r.data.url);
   }
-};
+  return out;
+}
 
-module.exports = handler;   // dipakai Vercel (api/index.js)
-if (require.main === module)  // dipakai lokal: node server.js
-  http.createServer(handler).listen(PORT, '127.0.0.1', () => console.log(`API siap di http://localhost:${PORT}  (sumber: ${BASE})`));
+/
